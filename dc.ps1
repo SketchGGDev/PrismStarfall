@@ -1,41 +1,11 @@
-# Get-DiscordCallIP_STUN.ps1
-# Uses STUN to validate Discord voice server IP
+function Get-DiscordCallIPs {
+    Write-Host "[*] Fetching local IP addresses..." -ForegroundColor Cyan
+    $localIPs = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -ne "Loopback Pseudo-Interface 1" }).IPAddress
+    Write-Host "[+] Local IP(s): $($localIPs -join ', ')" -ForegroundColor Green
 
-Add-Type -AssemblyName System.Net
+    Write-Host "[*] Scanning active UDP connections for Discord voice traffic..." -ForegroundColor Cyan
+    $connections = Get-NetUDPEndpoint | Where-Object { $_.LocalPort -gt 1024 }
 
-function Send-STUNRequest {
-    param(
-        [string]$TargetIP,
-        [int]$TargetPort = 3478  # Standard STUN port, Discord uses similar
-    )
-
-    try {
-        $stunMsg = [System.Convert]::FromBase64String("AAAAEAAAAP///wAAAAAAAAAAAAAAAA==") # STUN binding request
-        $udpClient = New-Object System.Net.Sockets.UdpClient
-        $udpClient.Client.ReceiveTimeout = 2000
-        $remoteEP = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($TargetIP), $TargetPort)
-        
-        $bytesSent = $udpClient.Send($stunMsg, $stunMsg.Length, $remoteEP)
-        $receiveEP = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
-        $response = $udpClient.Receive([ref]$receiveEP)
-        $udpClient.Close()
-
-        if ($response.Length -gt 0) {
-            return $receiveEP.Address.IPAddressToString
-        }
-    } catch {
-        return $null
-    }
-    return $null
-}
-
-function Get-ActiveDiscordCallIP {
-    Write-Host "[*] Scanning for active Discord voice connections..." -ForegroundColor Cyan
-
-    # 1. Get all UDP endpoints
-    $connections = Get-NetUDPEndpoint | Where-Object { $_.LocalPort -gt 1024 -and $_.RemoteAddress -ne "0.0.0.0" }
-
-    # 2. Known Discord voice domains
     $discordDomains = @(
         "voice.discord.gg",
         "us-east1.voice.discord.gg",
@@ -52,53 +22,35 @@ function Get-ActiveDiscordCallIP {
         } catch {}
     }
 
-    # 3. Find connections matching known voice IPs
-    $candidateConnections = @()
+    $potentialDiscordIPs = @()
     foreach ($conn in $connections) {
-        if ($knownVoiceIPs -contains $conn.RemoteAddress) {
-            $candidateConnections += $conn
+        $remoteIP = $conn.RemoteAddress
+        $remotePort = $conn.RemotePort
+        if ($remoteIP -in @("0.0.0.0", "255.255.255.255", "::", "")) { continue }
+        if ($knownVoiceIPs -contains $remoteIP) {
+            $potentialDiscordIPs += [PSCustomObject]@{ RemoteIP = $remoteIP; RemotePort = $remotePort; LocalPort = $conn.LocalPort; Status = "Known Discord Voice Server" }
+        } elseif ($remotePort -ge 50000 -and $remotePort -le 60000 -and $remoteIP -match '^\d+\.\d+\.\d+\.\d+$') {
+            $potentialDiscordIPs += [PSCustomObject]@{ RemoteIP = $remoteIP; RemotePort = $remotePort; LocalPort = $conn.LocalPort; Status = "Suspected Voice (high UDP port)" }
         }
     }
 
-    if ($candidateConnections.Count -eq 0) {
-        Write-Host "[-] No Discord voice connections found via netstat." -ForegroundColor Yellow
-        Write-Host "[*] Make sure you are in an active voice call." -ForegroundColor Yellow
-        return
-    }
-
-    # 4. For each candidate, try STUN to confirm it's a media server
-    Write-Host "[*] Validating candidates via STUN..." -ForegroundColor Cyan
-    foreach ($conn in $candidateConnections) {
-        $ip = $conn.RemoteAddress
-        $port = $conn.RemotePort
-
-        # Try standard STUN port, but Discord may use the actual voice port
-        $stunPort = 3478
-        Write-Host "[*] Testing $ip:$stunPort ..." -ForegroundColor Gray
-        $responseIP = Send-STUNRequest -TargetIP $ip -TargetPort $stunPort
-
-        if ($responseIP -ne $null) {
-            Write-Host "[+] CONFIRMED: Active Discord call server IP = $ip" -ForegroundColor Green
-            Write-Host "[+] Port: $port" -ForegroundColor Green
-            Write-Host "[+] STUN response from: $responseIP" -ForegroundColor Gray
-
-            # Reverse DNS
+    $uniqueIPs = $potentialDiscordIPs | Sort-Object RemoteIP -Unique
+    if ($uniqueIPs.Count -eq 0) {
+        Write-Host "[-] No Discord voice IPs found. Make sure you are in a call and the call is active." -ForegroundColor Yellow
+        Write-Host "[*] Try running as Administrator and ensure Discord is using UDP." -ForegroundColor Yellow
+    } else {
+        Write-Host "[+] Found $($uniqueIPs.Count) potential Discord voice endpoints:" -ForegroundColor Green
+        $uniqueIPs | Format-Table RemoteIP, RemotePort, LocalPort, Status -AutoSize
+        Write-Host "[*] Attempting reverse DNS:" -ForegroundColor Cyan
+        foreach ($entry in $uniqueIPs) {
             try {
-                $hostname = [System.Net.Dns]::GetHostEntry($ip).HostName
-                Write-Host "[+] Hostname: $hostname" -ForegroundColor Gray
+                $hostname = [System.Net.Dns]::GetHostEntry($entry.RemoteIP).HostName
+                Write-Host "  $($entry.RemoteIP) -> $hostname" -ForegroundColor Gray
             } catch {
-                Write-Host "[+] Hostname: (no PTR)" -ForegroundColor Gray
+                Write-Host "  $($entry.RemoteIP) -> (no PTR record)" -ForegroundColor Gray
             }
-            return
         }
     }
-
-    # Fallback: if STUN fails, show the best candidate anyway
-    Write-Host "[*] STUN validation failed or timed out. Showing best candidate:" -ForegroundColor Yellow
-    $best = $candidateConnections[0]
-    Write-Host "[+] Likely Discord call IP: $($best.RemoteAddress)" -ForegroundColor Green
-    Write-Host "[+] Port: $($best.RemotePort)" -ForegroundColor Green
+    Write-Host "[*] To see all current connections in real-time, use: netstat -ano | findstr UDP" -ForegroundColor DarkGray
 }
-
-# Run
-Get-ActiveDiscordCallIP
+Get-DiscordCallIPs
